@@ -15,6 +15,7 @@
 #define SCL_PIN   20   // opschrift SCL -> OLED SCL
 
 #define LED_ONBOARD 13 // rode led op de Feather (alleen voor foutmelding)
+#define KNOP_PIN    38 // gebruikersknop "SW38" op de Feather (LOW = ingedrukt)
 
 MFRC522 rfid(SS_PIN, RST_PIN);
 Adafruit_SSD1306 display(128, 64, &Wire, -1);
@@ -39,6 +40,7 @@ const char* lintKleur[2] = { "RODE lint", "GELE lint" };
 int actief = 0;
 const int TOONTIJD_SEC = 30;             // zet op 10 om sneller te testen
 unsigned long laatsteReset = 0;
+const unsigned long VASTHOUDTIJD_MS = 1000; // zo lang moet de tag blijven liggen
 
 // ---- Hulpfunctie: tekst horizontaal centreren ---------------------
 void midden(const char* tekst, int y, int grootte) {
@@ -70,7 +72,17 @@ void toonCode() {
     snprintf(aftel, sizeof(aftel), "Nog %d seconden", s);
     midden(aftel, 56, 1);                        // blauw, onderaan
     display.display();
-    delay(1000);
+
+    // 1 seconde wachten, maar ondertussen de knop in de gaten houden
+    unsigned long start = millis();
+    while (millis() - start < 1000) {
+      if (digitalRead(KNOP_PIN) == LOW) {
+        Serial.println("Timer overgeslagen met de knop.");
+        while (digitalRead(KNOP_PIN) == LOW) delay(10); // wachten tot losgelaten
+        return;
+      }
+      delay(10);
+    }
   }
 }
 
@@ -106,6 +118,45 @@ void printUid() {
   Serial.println();
 }
 
+// Kijkt of dezelfde tag nog op de lezer ligt.
+// Na PICC_HaltA "slaapt" de tag; WakeupA maakt hem weer wakker
+// als hij nog in het veld is, daarna lezen we de UID opnieuw.
+bool zelfdeTagNogAanwezig(const byte* uid, byte lengte) {
+  byte atqa[2];
+  byte atqaSize = sizeof(atqa);
+  rfid.PICC_HaltA();
+  if (rfid.PICC_WakeupA(atqa, &atqaSize) != MFRC522::STATUS_OK) return false;
+  if (!rfid.PICC_ReadCardSerial()) return false;
+  if (rfid.uid.size != lengte) return false;
+  for (byte i = 0; i < lengte; i++) {
+    if (rfid.uid.uidByte[i] != uid[i]) return false;
+  }
+  return true;
+}
+
+// De tag moet VASTHOUDTIJD_MS lang blijven liggen.
+// Eén gemiste meting na elkaar wordt getolereerd (RFID hapert soms).
+bool tagLangGenoegVastgehouden() {
+  byte uid[10];
+  byte lengte = rfid.uid.size;
+  memcpy(uid, rfid.uid.uidByte, lengte);
+
+  unsigned long start = millis();
+  int gemist = 0;
+  while (millis() - start < VASTHOUDTIJD_MS) {
+    // Geen scherm tonen: de hint blijft staan, zodat de gebruiker
+    // niet kan zien of dit de juiste wilg is.
+    if (zelfdeTagNogAanwezig(uid, lengte)) {
+      gemist = 0;
+    } else if (++gemist > 1) {
+      Serial.println("Tag te snel weggehaald.");
+      return false;
+    }
+    delay(50);
+  }
+  return true;
+}
+
 void resetLezer() {
   rfid.PCD_Init();
   laatsteReset = millis();
@@ -114,6 +165,7 @@ void resetLezer() {
 // ---- Setup -------------------------------------------------------
 void setup() {
   Serial.begin(115200);
+  pinMode(KNOP_PIN, INPUT); // GPIO38 heeft een pull-up op het bordje zelf
 
   SPI.begin(SCK_PIN, MISO_PIN, MOSI_PIN, SS_PIN);
   rfid.PCD_Init();
@@ -141,7 +193,9 @@ void loop() {
     printUid();
     int w = welkeWilg();
 
-    if (w == actief) {
+    if (w == actief && !tagLangGenoegVastgehouden()) {
+      // te snel weggehaald: niets doen, terug naar de hint
+    } else if (w == actief) {
       Serial.println("Juist!");
       toonCode();
       actief = 1 - actief;
